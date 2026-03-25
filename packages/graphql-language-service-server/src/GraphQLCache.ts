@@ -122,7 +122,9 @@ export class GraphQLCache {
   _schemaMap: LRUCache<Uri, GraphQLSchema>;
   _typeExtensionMap: Map<Uri, number>;
   _fragmentDefinitionsCache: Map<Uri, Map<string, FragmentInfo>>;
+  _fragmentDefinitionsCacheInFlight: Map<Uri, Promise<Map<string, FragmentInfo>>>;
   _typeDefinitionsCache: Map<Uri, Map<string, ObjectTypeInfo>>;
+  _typeDefinitionsCacheInFlight: Map<Uri, Promise<Map<string, ObjectTypeInfo>>>;
   _parser: typeof parseDocument;
   _logger: Logger | NoopLogger;
   _onSchemaChange?: OnSchemaChange;
@@ -153,7 +155,9 @@ export class GraphQLCache {
       updateAgeOnGet: false,
     });
     this._fragmentDefinitionsCache = new Map();
+    this._fragmentDefinitionsCacheInFlight = new Map();
     this._typeDefinitionsCache = new Map();
+    this._typeDefinitionsCacheInFlight = new Map();
     this._typeExtensionMap = new Map();
     this._parser = parser;
     this._logger = logger;
@@ -267,15 +271,24 @@ export class GraphQLCache {
       return this._fragmentDefinitionsCache.get(cacheKey) || new Map();
     }
 
-    const list = await this._readFilesFromInputDirs(rootDir, projectConfig);
+    // Deduplicate concurrent calls: if a read is already in-flight for this
+    // project, return the same promise instead of starting a second glob+read.
+    if (this._fragmentDefinitionsCacheInFlight.has(cacheKey)) {
+      return this._fragmentDefinitionsCacheInFlight.get(cacheKey)!;
+    }
 
-    const { fragmentDefinitions, graphQLFileMap } =
-      await this.readAllGraphQLFiles(list);
+    const promise = (async () => {
+      const list = await this._readFilesFromInputDirs(rootDir, projectConfig);
+      const { fragmentDefinitions, graphQLFileMap } =
+        await this.readAllGraphQLFiles(list);
+      this._fragmentDefinitionsCache.set(cacheKey, fragmentDefinitions);
+      this._graphQLFileListCache.set(cacheKey, graphQLFileMap);
+      this._fragmentDefinitionsCacheInFlight.delete(cacheKey);
+      return fragmentDefinitions;
+    })();
 
-    this._fragmentDefinitionsCache.set(cacheKey, fragmentDefinitions);
-    this._graphQLFileListCache.set(cacheKey, graphQLFileMap);
-
-    return fragmentDefinitions;
+    this._fragmentDefinitionsCacheInFlight.set(cacheKey, promise);
+    return promise;
   };
 
   getObjectTypeDependenciesForAST = async (
@@ -354,13 +367,25 @@ export class GraphQLCache {
     if (this._typeDefinitionsCache.has(cacheKey)) {
       return this._typeDefinitionsCache.get(cacheKey) || new Map();
     }
-    const list = await this._readFilesFromInputDirs(rootDir, projectConfig);
-    const { objectTypeDefinitions, graphQLFileMap } =
-      await this.readAllGraphQLFiles(list);
-    this._typeDefinitionsCache.set(cacheKey, objectTypeDefinitions);
-    this._graphQLFileListCache.set(cacheKey, graphQLFileMap);
 
-    return objectTypeDefinitions;
+    // Deduplicate concurrent calls: if a read is already in-flight for this
+    // project, return the same promise instead of starting a second glob+read.
+    if (this._typeDefinitionsCacheInFlight.has(cacheKey)) {
+      return this._typeDefinitionsCacheInFlight.get(cacheKey)!;
+    }
+
+    const promise = (async () => {
+      const list = await this._readFilesFromInputDirs(rootDir, projectConfig);
+      const { objectTypeDefinitions, graphQLFileMap } =
+        await this.readAllGraphQLFiles(list);
+      this._typeDefinitionsCache.set(cacheKey, objectTypeDefinitions);
+      this._graphQLFileListCache.set(cacheKey, graphQLFileMap);
+      this._typeDefinitionsCacheInFlight.delete(cacheKey);
+      return objectTypeDefinitions;
+    })();
+
+    this._typeDefinitionsCacheInFlight.set(cacheKey, promise);
+    return promise;
   };
 
   _readFilesFromInputDirs = (
