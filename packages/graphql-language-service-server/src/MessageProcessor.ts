@@ -95,6 +95,7 @@ export class MessageProcessor {
   private _languageService!: GraphQLLanguageService;
   private _textDocumentCache = new Map<string, CachedDocumentType>();
   private _isInitialized = false;
+  private _initializationPromise: Promise<void> | null = null;
   private _isGraphQLConfigMissing: boolean | null = null;
   private _willShutdown = false;
   private _logger: Logger | NoopLogger;
@@ -361,9 +362,16 @@ export class MessageProcessor {
         if (this._isGraphQLConfigMissing === true && !isGraphQLConfigFile) {
           return true;
         }
-        // don't try to initialize again if we've already tried
-        // and the graphql config file or package.json entry isn't even there
-        await this._initializeGraphQLCaches();
+        // Deduplicate concurrent init calls: all callers wait on the same promise
+        // so that only one _initializeGraphQLCaches runs at a time.
+        if (!this._initializationPromise) {
+          this._initializationPromise = this._initializeGraphQLCaches().finally(
+            () => {
+              this._initializationPromise = null;
+            },
+          );
+        }
+        await this._initializationPromise;
         return isGraphQLConfigFile;
       }
       // if it has initialized, but this is another config file change, then let's handle it
