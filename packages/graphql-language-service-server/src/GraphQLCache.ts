@@ -121,10 +121,8 @@ export class GraphQLCache {
   _graphQLConfig: GraphQLConfig;
   _schemaMap: LRUCache<Uri, GraphQLSchema>;
   _typeExtensionMap: Map<Uri, number>;
-  _fragmentDefinitionsCache: Map<Uri, Map<string, FragmentInfo>>;
-  _fragmentDefinitionsCacheInFlight: Map<Uri, Promise<Map<string, FragmentInfo>>>;
-  _typeDefinitionsCache: Map<Uri, Map<string, ObjectTypeInfo>>;
-  _typeDefinitionsCacheInFlight: Map<Uri, Promise<Map<string, ObjectTypeInfo>>>;
+  _fragmentDefinitionsCache: Map<Uri, Promise<Map<string, FragmentInfo>>>;
+  _typeDefinitionsCache: Map<Uri, Promise<Map<string, ObjectTypeInfo>>>;
   _parser: typeof parseDocument;
   _logger: Logger | NoopLogger;
   _onSchemaChange?: OnSchemaChange;
@@ -155,9 +153,7 @@ export class GraphQLCache {
       updateAgeOnGet: false,
     });
     this._fragmentDefinitionsCache = new Map();
-    this._fragmentDefinitionsCacheInFlight = new Map();
     this._typeDefinitionsCache = new Map();
-    this._typeDefinitionsCacheInFlight = new Map();
     this._typeExtensionMap = new Map();
     this._parser = parser;
     this._logger = logger;
@@ -267,27 +263,22 @@ export class GraphQLCache {
     // If then, check the cache first.
     const rootDir = projectConfig.dirpath;
     const cacheKey = this._cacheKeyForProject(projectConfig);
-    if (this._fragmentDefinitionsCache.has(cacheKey)) {
-      return this._fragmentDefinitionsCache.get(cacheKey) || new Map();
-    }
 
-    // Deduplicate concurrent calls: if a read is already in-flight for this
-    // project, return the same promise instead of starting a second glob+read.
-    if (this._fragmentDefinitionsCacheInFlight.has(cacheKey)) {
-      return this._fragmentDefinitionsCacheInFlight.get(cacheKey)!;
+    // Return the existing promise (in-flight or already resolved) so that
+    // concurrent callers share a single glob+read and never see partial results.
+    if (this._fragmentDefinitionsCache.has(cacheKey)) {
+      return this._fragmentDefinitionsCache.get(cacheKey) ?? Promise.resolve(new Map());
     }
 
     const promise = (async () => {
       const list = await this._readFilesFromInputDirs(rootDir, projectConfig);
       const { fragmentDefinitions, graphQLFileMap } =
         await this.readAllGraphQLFiles(list);
-      this._fragmentDefinitionsCache.set(cacheKey, fragmentDefinitions);
       this._graphQLFileListCache.set(cacheKey, graphQLFileMap);
-      this._fragmentDefinitionsCacheInFlight.delete(cacheKey);
       return fragmentDefinitions;
     })();
 
-    this._fragmentDefinitionsCacheInFlight.set(cacheKey, promise);
+    this._fragmentDefinitionsCache.set(cacheKey, promise);
     return promise;
   };
 
@@ -364,27 +355,22 @@ export class GraphQLCache {
     // If then, check the cache first.
     const rootDir = projectConfig.dirpath;
     const cacheKey = this._cacheKeyForProject(projectConfig);
-    if (this._typeDefinitionsCache.has(cacheKey)) {
-      return this._typeDefinitionsCache.get(cacheKey) || new Map();
-    }
 
-    // Deduplicate concurrent calls: if a read is already in-flight for this
-    // project, return the same promise instead of starting a second glob+read.
-    if (this._typeDefinitionsCacheInFlight.has(cacheKey)) {
-      return this._typeDefinitionsCacheInFlight.get(cacheKey)!;
+    // Return the existing promise (in-flight or already resolved) so that
+    // concurrent callers share a single glob+read and never see partial results.
+    if (this._typeDefinitionsCache.has(cacheKey)) {
+      return this._typeDefinitionsCache.get(cacheKey) ?? Promise.resolve(new Map());
     }
 
     const promise = (async () => {
       const list = await this._readFilesFromInputDirs(rootDir, projectConfig);
       const { objectTypeDefinitions, graphQLFileMap } =
         await this.readAllGraphQLFiles(list);
-      this._typeDefinitionsCache.set(cacheKey, objectTypeDefinitions);
       this._graphQLFileListCache.set(cacheKey, graphQLFileMap);
-      this._typeDefinitionsCacheInFlight.delete(cacheKey);
       return objectTypeDefinitions;
     })();
 
-    this._typeDefinitionsCacheInFlight.set(cacheKey, promise);
+    this._typeDefinitionsCache.set(cacheKey, promise);
     return promise;
   };
 
@@ -473,7 +459,6 @@ export class GraphQLCache {
     filePath: Uri,
     contents: Array<CachedContent>,
   ): Promise<void> {
-    const cache = this._fragmentDefinitionsCache.get(projectCacheKey);
     const asts = contents.map(({ query }) => {
       try {
         return {
@@ -484,8 +469,11 @@ export class GraphQLCache {
         return { ast: null, query };
       }
     });
-    if (cache) {
-      // first go through the fragment list to delete the ones from this file
+
+    const existingPromise = this._fragmentDefinitionsCache.get(projectCacheKey);
+    if (existingPromise) {
+      // Await the existing promise to get the resolved map, then mutate it in place.
+      const cache = await existingPromise;
       for (const [key, value] of cache.entries()) {
         if (value.filePath === filePath) {
           cache.delete(key);
@@ -493,12 +481,11 @@ export class GraphQLCache {
       }
       this._setFragmentCache(asts, cache, filePath);
     } else {
-      const newFragmentCache = this._setFragmentCache(
-        asts,
-        new Map(),
-        filePath,
+      const newCache = this._setFragmentCache(asts, new Map(), filePath);
+      this._fragmentDefinitionsCache.set(
+        projectCacheKey,
+        Promise.resolve(newCache),
       );
-      this._fragmentDefinitionsCache.set(projectCacheKey, newFragmentCache);
     }
   }
   _setFragmentCache(
@@ -528,7 +515,6 @@ export class GraphQLCache {
     filePath: Uri,
     contents: Array<CachedContent>,
   ): Promise<void> {
-    const cache = this._typeDefinitionsCache.get(projectCacheKey);
     const asts = contents.map(({ query }) => {
       try {
         return {
@@ -539,8 +525,11 @@ export class GraphQLCache {
         return { ast: null, query };
       }
     });
-    if (cache) {
-      // first go through the types list to delete the ones from this file
+
+    const existingPromise = this._typeDefinitionsCache.get(projectCacheKey);
+    if (existingPromise) {
+      // Await the existing promise to get the resolved map, then mutate it in place.
+      const cache = await existingPromise;
       for (const [key, value] of cache.entries()) {
         if (value.filePath === filePath) {
           cache.delete(key);
@@ -548,8 +537,8 @@ export class GraphQLCache {
       }
       this._setDefinitionCache(asts, cache, filePath);
     } else {
-      const newTypeCache = this._setDefinitionCache(asts, new Map(), filePath);
-      this._typeDefinitionsCache.set(projectCacheKey, newTypeCache);
+      const newCache = this._setDefinitionCache(asts, new Map(), filePath);
+      this._typeDefinitionsCache.set(projectCacheKey, Promise.resolve(newCache));
     }
   }
   _setDefinitionCache(
